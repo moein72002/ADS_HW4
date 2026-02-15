@@ -8,17 +8,40 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.inspection import permutation_importance
 
 
+def disable_inplace_activations(model: torch.nn.Module) -> int:
+    """
+    Turn off inplace behavior for common activation layers.
+
+    Backward hooks used by Grad-CAM can fail when activations run inplace.
+    """
+    changed = 0
+    for module in model.modules():
+        if isinstance(module, (nn.ReLU, nn.LeakyReLU, nn.ELU, nn.SELU, nn.CELU, nn.Hardswish)):
+            if hasattr(module, "inplace") and module.inplace:
+                module.inplace = False
+                changed += 1
+    return changed
+
+
 class GradCAM:
-    def __init__(self, model: torch.nn.Module, target_layer: torch.nn.Module):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        target_layer: torch.nn.Module,
+        auto_fix_inplace: bool = True,
+    ):
         self.model = model
         self.target_layer = target_layer
         self.activations = None
         self.gradients = None
         self.handles = []
+        if auto_fix_inplace:
+            disable_inplace_activations(self.model)
         self._register_hooks()
 
     def _register_hooks(self):
@@ -42,7 +65,7 @@ class GradCAM:
         if class_idx is None:
             class_idx = int(logits.argmax(dim=1).item())
         score = logits[:, class_idx].sum()
-        score.backward(retain_graph=True)
+        score.backward()
 
         # Global-average-pool gradients over spatial dimensions.
         weights = self.gradients.mean(dim=(2, 3), keepdim=True)
@@ -169,4 +192,3 @@ def plot_feature_importance(feature_names: list[str], values: np.ndarray, top_k:
     plt.title("Feature Importance (Top)")
     plt.tight_layout()
     plt.show()
-

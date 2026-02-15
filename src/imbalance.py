@@ -35,6 +35,36 @@ def _as_series(y):
     return pd.Series(y)
 
 
+def _compute_fill_values(train_df: pd.DataFrame) -> dict[Any, Any]:
+    """Compute per-column fill values from training data only."""
+    fill_values: dict[Any, Any] = {}
+    for col in train_df.columns:
+        series = train_df[col]
+        if pd.api.types.is_numeric_dtype(series):
+            val = series.median()
+            if pd.isna(val):
+                val = 0.0
+        else:
+            mode = series.mode(dropna=True)
+            val = mode.iloc[0] if not mode.empty else "missing"
+        fill_values[col] = val
+    return fill_values
+
+
+def _impute_train_test(X_train, X_test):
+    """
+    Fill missing values using statistics computed on X_train.
+
+    This keeps evaluation fair and avoids NaN-related estimator failures.
+    """
+    Xtr = _as_frame(X_train)
+    Xte = _as_frame(X_test)
+    fill_values = _compute_fill_values(Xtr)
+    Xtr = Xtr.fillna(fill_values)
+    Xte = Xte.fillna(fill_values)
+    return Xtr, Xte
+
+
 def random_undersample(X, y, ratio: float = 1.0, random_state: int = 42):
     """
     Undersample majority class.
@@ -93,7 +123,7 @@ def _simple_smote_numeric(X, y, ratio: float = 1.0, k_neighbors: int = 5, random
     """Lightweight SMOTE fallback for numeric-only features."""
     Xf = _as_frame(X)
     ys = _as_series(y)
-    if not all(np.issubdtype(dt, np.number) for dt in Xf.dtypes):
+    if not all(pd.api.types.is_numeric_dtype(dt) or pd.api.types.is_bool_dtype(dt) for dt in Xf.dtypes):
         raise ValueError("Fallback SMOTE supports only numeric features.")
 
     counts = ys.value_counts()
@@ -109,7 +139,7 @@ def _simple_smote_numeric(X, y, ratio: float = 1.0, k_neighbors: int = 5, random
     if n_new <= 0:
         return Xf.copy(), ys.copy()
 
-    X_min = Xf[ys == min_class].to_numpy()
+    X_min = Xf[ys == min_class].astype(float).to_numpy()
     rng = check_random_state(random_state)
 
     # Pairwise distances among minority points and nearest-neighbor indices.
@@ -165,16 +195,18 @@ def fit_and_evaluate_strategy(
     random_state: int = 42,
 ) -> tuple[dict[str, float], Any]:
     model = clone(base_model)
-    X_res, y_res = X_train, y_train
+    # Impute first so all strategies, including SMOTE, receive finite inputs.
+    X_train_imp, X_test_imp = _impute_train_test(X_train, X_test)
+    X_res, y_res = X_train_imp, y_train
 
     if strategy_name == "baseline":
         pass
     elif strategy_name == "undersample":
-        X_res, y_res = random_undersample(X_train, y_train, ratio=ratio, random_state=random_state)
+        X_res, y_res = random_undersample(X_train_imp, y_train, ratio=ratio, random_state=random_state)
     elif strategy_name == "oversample":
-        X_res, y_res = random_oversample(X_train, y_train, ratio=ratio, random_state=random_state)
+        X_res, y_res = random_oversample(X_train_imp, y_train, ratio=ratio, random_state=random_state)
     elif strategy_name == "smote":
-        X_res, y_res = smote_resample(X_train, y_train, ratio=ratio, random_state=random_state)
+        X_res, y_res = smote_resample(X_train_imp, y_train, ratio=ratio, random_state=random_state)
     elif strategy_name == "cost_sensitive":
         if hasattr(model, "set_params"):
             model.set_params(class_weight=compute_balanced_class_weights(y_train))
@@ -182,8 +214,8 @@ def fit_and_evaluate_strategy(
         raise ValueError(f"Unknown strategy: {strategy_name}")
 
     model.fit(X_res, y_res)
-    y_pred = model.predict(X_test)
-    y_score = model.predict_proba(X_test)[:, 1] if hasattr(model, "predict_proba") else None
+    y_pred = model.predict(X_test_imp)
+    y_score = model.predict_proba(X_test_imp)[:, 1] if hasattr(model, "predict_proba") else None
     metrics = evaluate_predictions(y_test, y_pred, y_score=y_score)
     metrics.update(
         {
@@ -193,4 +225,3 @@ def fit_and_evaluate_strategy(
         }
     )
     return metrics, model
-
